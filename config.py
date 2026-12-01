@@ -16,7 +16,7 @@ K_MARKET_TICKERS = [
 ]
 
 SEMI_MARKET_TICKERS = [
-    '^SOX', 'ANT', 'NVDA', 'MU', 'SNDK', 'INTC', 'AMD', 'PLTR', 'ORCL', 'AVGO', 'NBIS', 'CRWV', 'DRAM', 'CCML', 'AIQ', 'BAI',
+    '^SOX', 'ANT', 'NVDA', 'MU', 'SNDK', 'INTC', 'AMD', 'CRWD', 'PLTR', 'ORCL', 'AVGO', 'NBIS', 'CRWV', 'DRAM', 'CCML', 'AIQ', 'BAI',
     '005930.KS', '009150.KS', '402340.KS', '000660.KS', 'SKHY', '285A.T', '6981.T', '688825.SS'
 ]
 
@@ -85,6 +85,7 @@ INDICATORS_META = {
     'SNDK': {'name': '샌디스크(SNDK)', 'negative_favorable': False},
     'INTC': {'name': '인텔(INTC)', 'negative_favorable': False},
     'AMD': {'name': 'AMD(AMD)', 'negative_favorable': False},
+    'CRWD': {'name': '크라우드스트라이크(CRWD)', 'negative_favorable': False},
     'PLTR': {'name': '팔란티어(PLTR)', 'negative_favorable': False},
     'ORCL': {'name': '오라클(ORCL)', 'negative_favorable': False},
     'AVGO': {'name': '브로드컴(AVGO)', 'negative_favorable': False},
