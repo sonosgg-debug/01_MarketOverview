@@ -1221,68 +1221,190 @@ def fetch_fundamentals_direct(existing_per=None, existing_pbr=None, force=False)
     if existing_pbr: fallback["KOSPI_PBR"] = existing_pbr
     return fallback
 
+def _load_kofia_funds_from_db():
+    """중앙 SQLite 캐시 DB(krx_market_cache.db)의 kofia_market_funds 테이블에서 증시자금 이력 로드."""
+    db_path = get_krx_db_path()
+    if not db_path.exists():
+        return []
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        cur = conn.execute(
+            "SELECT date, deposit_eok, credit_eok, credit_ratio, liquidation_eok, source "
+            "FROM kofia_market_funds ORDER BY date ASC"
+        )
+        rows = [dict(r) for r in cur.fetchall()]
+        conn.close()
+        return rows
+    except Exception as e:
+        print(f"[KOFIA DB] Read warning: {e}")
+        return []
+
+
+def _save_kofia_funds_to_db(rows_to_save: list, source: str = "KOFIA"):
+    """증시자금 데이터를 중앙 SQLite DB에 저장 (KOFIA 공식 데이터는 NAVER로 덮어쓰지 않도록 보호)."""
+    db_path = get_krx_db_path()
+    if not db_path.exists() or not rows_to_save:
+        return
+    try:
+        now_str = datetime.now(KST).strftime("%Y-%m-%d %H:%M:%S")
+        conn = sqlite3.connect(str(db_path), timeout=5.0)
+        with conn:
+            conn.execute("""
+            CREATE TABLE IF NOT EXISTS kofia_market_funds (
+                date TEXT PRIMARY KEY,
+                deposit_eok REAL,
+                credit_eok REAL,
+                credit_ratio REAL,
+                liquidation_eok REAL,
+                source TEXT DEFAULT 'KOFIA',
+                updated_at TEXT
+            );
+            """)
+            for r in rows_to_save:
+                d = r["date"]
+                cur = conn.execute("SELECT source, liquidation_eok FROM kofia_market_funds WHERE date = ?", (d,))
+                ex = cur.fetchone()
+                if source == "NAVER" and ex and ex[0] == "KOFIA":
+                    continue
+                dep = r.get("deposit_eok")
+                cred = r.get("credit_eok")
+                liq = r.get("liquidation_eok")
+                if liq is None and ex:
+                    liq = ex[1]
+                ratio = round((cred / dep) * 100.0, 2) if (dep and dep > 0 and cred is not None) else None
+                conn.execute("""
+                INSERT OR REPLACE INTO kofia_market_funds
+                    (date, deposit_eok, credit_eok, credit_ratio, liquidation_eok, source, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, (d, dep, cred, ratio, liq, source, now_str))
+        conn.close()
+    except Exception as e:
+        print(f"[KOFIA DB] Save warning: {e}")
+
+
+def _fetch_naver_trend_deposit(page_size: int = 20):
+    """오라클 서버에서도 차단 없이 0.2초 내 동작하는 네이버 증권 증시자금동향 API 조회."""
+    try:
+        url = f"https://stock.naver.com/api/domestic/market/trendDeposit?page=1&pageSize={page_size}"
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Referer": "https://stock.naver.com/market/stock/kr/deposit",
+        }
+        resp = requests.get(url, headers=headers, timeout=6)
+        if resp.status_code != 200:
+            return []
+        rows = []
+        for it in resp.json().get("content", []):
+            raw_d = str(it.get("bizdate", "")).strip()
+            if len(raw_d) != 8:
+                continue
+            d_fmt = f"{raw_d[:4]}-{raw_d[4:6]}-{raw_d[6:8]}"
+            dep = round(float(str(it.get("customerDeposit", 0)).replace(",", "")), 2)
+            cred = round(float(str(it.get("creditLoan", 0)).replace(",", "")), 2)
+            if dep > 0:
+                rows.append({"date": d_fmt, "deposit_eok": dep, "credit_eok": cred, "liquidation_eok": None})
+        return rows
+    except Exception as e:
+        print(f"[KOFIA] Naver trendDeposit fallback error: {e}")
+        return []
+
+
 def fetch_kofia_stats_direct(existing_dep=None, existing_cred=None, existing_liq=None, force=False):
     """
-    Fetch Customer Deposits, Credit Balance, and Margin Call directly from KOFIA FreeSIS.
-    Completely decoupled from KRX / PyKRX, ultra-fast (~1.5s).
+    Fetch Customer Deposits, Credit Balance, and Margin Call.
+    - 1순위: 중앙 SQLite 캐시 DB(kofia_market_funds) 공동 활용 (01·03 앱 100% 동일 데이터)
+    - 오라클 서버 환경: 방화벽 차단된 freesis.kofia.or.kr 직접 호출 원천 제거 (15초 타임아웃 제거),
+      미갱신 시 네이버 증권 trendDeposit API(0.2초)로 무중단 보완 (KOFIA 공식행 보호).
+    - 로컬 PC 환경: DB 미갱신 또는 강제 새로고침 시 KOFIA FreeSIS 공식 3종 직접 수집 후 DB 반영.
     """
     expected_kofia_day = get_latest_expected_kofia_date()
-
-    if not force and existing_dep and existing_cred and existing_liq:
-        dep_hist = existing_dep.get("history", [])
-        if dep_hist:
-            last_d = str(dep_hist[-1].get("date", "")).split("T")[0]
-            if last_d >= expected_kofia_day:
-                return {
-                    "CUSTOMER_DEPOSITS": existing_dep,
-                    "CREDIT_BALANCE": existing_cred,
-                    "MARGIN_CALL": existing_liq
-                }
+    is_oracle_server = os.path.exists("/home/ubuntu/apps")
 
     try:
-        today_k = datetime.now(KST)
-        start_date_k = (today_k - timedelta(days=20)).strftime("%Y%m%d")
-        end_date_k = today_k.strftime("%Y%m%d")
+        # 1. 중앙 SQLite DB에서 기존 이력 로드
+        db_rows = _load_kofia_funds_from_db()
+        db_latest_date = db_rows[-1]["date"] if db_rows else ""
+        db_latest_source = db_rows[-1].get("source", "") if db_rows else ""
 
-        deposit_map, credit_map = fetch_kofia_deposits_credit(start_date_k, end_date_k)
-        liq_map = fetch_kofia_liquidation(start_date_k, end_date_k)
+        need_refresh = force or (not db_rows) or (db_latest_date < expected_kofia_day)
+        # 로컬 PC에서는 최신 행이 NAVER 임시값일 경우 KOFIA 공식 3종으로 즉시 보정
+        if (not is_oracle_server) and db_latest_source == "NAVER":
+            need_refresh = True
 
-        # Update deposits_history.json
+        if need_refresh:
+            if is_oracle_server:
+                # 오라클 서버: 차단된 KOFIA 직접 호출 생략 -> 네이버 trendDeposit으로 0.2초 안전 보완
+                nav_rows = _fetch_naver_trend_deposit(page_size=20)
+                if nav_rows:
+                    _save_kofia_funds_to_db(nav_rows, source="NAVER")
+                    db_rows = _load_kofia_funds_from_db()
+            else:
+                # 로컬 PC(한국 IP): KOFIA FreeSIS 공식 3종 직접 조회
+                today_k = datetime.now(KST)
+                start_date_k = (today_k - timedelta(days=30)).strftime("%Y%m%d")
+                end_date_k = (today_k + timedelta(days=1)).strftime("%Y%m%d")
+                deposit_map, credit_map = fetch_kofia_deposits_credit(start_date_k, end_date_k)
+                liq_map = fetch_kofia_liquidation(start_date_k, end_date_k)
+                common_dates = sorted(set(deposit_map.keys()) | set(credit_map.keys()) | set(liq_map.keys()))
+                fresh_rows = [
+                    {
+                        "date": d_str,
+                        "deposit_eok": deposit_map.get(d_str),
+                        "credit_eok": credit_map.get(d_str),
+                        "liquidation_eok": liq_map.get(d_str),
+                    }
+                    for d_str in common_dates
+                ]
+                if fresh_rows:
+                    _save_kofia_funds_to_db(fresh_rows, source="KOFIA")
+                    db_rows = _load_kofia_funds_from_db()
+
+        # 2. DB 이력 + 로컬 JSON 폴백 병합
         dep_path = get_data_path("deposits_history.json")
-        dep_history = []
+        liq_path = get_data_path("liquidation_history.json")
+
+        hist_map = {}
         if os.path.exists(dep_path):
             try:
                 with open(dep_path, "r", encoding="utf-8") as f:
-                    dep_history = json.load(f)
+                    for item in json.load(f):
+                        if item.get("date") and item.get("deposit") is not None and item.get("credit") is not None:
+                            hist_map[item["date"]] = {"date": item["date"], "deposit": float(item["deposit"]), "credit": float(item["credit"])}
             except Exception:
-                dep_history = []
-        hist_map = {item['date']: item for item in dep_history}
-        common_dates = set(deposit_map.keys()) & set(credit_map.keys())
-        for d_str in common_dates:
-            hist_map[d_str] = {
-                'date': d_str,
-                'deposit': deposit_map[d_str],
-                'credit': credit_map[d_str]
-            }
-        new_dep_history = sorted(hist_map.values(), key=lambda x: x['date'])[-250:]
-        with open(dep_path, "w", encoding="utf-8") as f:
-            json.dump(new_dep_history, f, indent=4)
+                pass
 
-        # Update liquidation_history.json
-        liq_path = get_data_path("liquidation_history.json")
-        liq_history = []
+        hist_map_liq = {}
         if os.path.exists(liq_path):
             try:
                 with open(liq_path, "r", encoding="utf-8") as f:
-                    liq_history = json.load(f)
+                    for item in json.load(f):
+                        if item.get("date") and item.get("liquidation") is not None:
+                            hist_map_liq[item["date"]] = float(item["liquidation"])
             except Exception:
-                liq_history = []
-        hist_map_liq = {item['date']: item['liquidation'] for item in liq_history}
-        for d_str, val in liq_map.items():
-            hist_map_liq[d_str] = val
+                pass
+
+        # 중앙 DB 데이터를 최우선으로 병합
+        for r in db_rows:
+            d = r["date"]
+            if r.get("deposit_eok") is not None and r.get("credit_eok") is not None:
+                hist_map[d] = {"date": d, "deposit": float(r["deposit_eok"]), "credit": float(r["credit_eok"])}
+            if r.get("liquidation_eok") is not None:
+                hist_map_liq[d] = float(r["liquidation_eok"])
+
+        new_dep_history = sorted(hist_map.values(), key=lambda x: x["date"])[-250:]
         new_liq_history = [{"date": d, "liquidation": v} for d, v in sorted(hist_map_liq.items())][-250:]
-        with open(liq_path, "w", encoding="utf-8") as f:
-            json.dump(new_liq_history, f, indent=4)
+
+        # 로컬 JSON 캐시도 최신화 유지
+        try:
+            if new_dep_history:
+                with open(dep_path, "w", encoding="utf-8") as f:
+                    json.dump(new_dep_history, f, indent=4)
+            if new_liq_history:
+                with open(liq_path, "w", encoding="utf-8") as f:
+                    json.dump(new_liq_history, f, indent=4)
+        except Exception:
+            pass
 
         results = {}
         cache_updates = {}
