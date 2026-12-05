@@ -1039,16 +1039,27 @@ def fetch_vkospi_direct(existing_item=None, force=False):
     # 1. Query SQLite cache DB
     db_path = get_krx_db_path()
     db_rows = []
+    has_ohlc_cols = False
     if db_path.exists():
         try:
             conn = sqlite3.connect(str(db_path), timeout=5)
             cur = conn.cursor()
-            cur.execute("""
-                SELECT date, close
-                FROM index_fundamentals
-                WHERE ticker = 'VKOSPI' AND close > 0
-                ORDER BY date ASC
-            """)
+            cols = {r[1] for r in cur.execute("PRAGMA table_info(index_fundamentals)").fetchall()}
+            has_ohlc_cols = {"open", "high", "low"}.issubset(cols)
+            if has_ohlc_cols:
+                cur.execute("""
+                    SELECT date, open, high, low, close
+                    FROM index_fundamentals
+                    WHERE ticker = 'VKOSPI' AND close > 0
+                    ORDER BY date ASC
+                """)
+            else:
+                cur.execute("""
+                    SELECT date, close
+                    FROM index_fundamentals
+                    WHERE ticker = 'VKOSPI' AND close > 0
+                    ORDER BY date ASC
+                """)
             db_rows = cur.fetchall()
             conn.close()
         except Exception as e:
@@ -1057,19 +1068,42 @@ def fetch_vkospi_direct(existing_item=None, force=False):
     cache_hist = old_cache.get("vkospi", {}).get("history", [])
     base_hist = (existing_item.get("history") if existing_item and existing_item.get("history") else cache_hist) or []
     hist_map = {str(h["date"]).split("T")[0]: float(h["value"]) for h in base_hist if "date" in h and "value" in h}
+    ohlc_map = {}
 
     for row in db_rows:
         d_raw = str(row[0]).strip()
         d_fmt = f"{d_raw[:4]}-{d_raw[4:6]}-{d_raw[6:]}" if len(d_raw) == 8 else d_raw
-        hist_map[d_fmt] = round(float(row[1]), 2)
+        if has_ohlc_cols:
+            close_v = round(float(row[4]), 2)
+            open_v = round(float(row[1]), 2) if row[1] and float(row[1]) > 0 else close_v
+            high_v = round(float(row[2]), 2) if row[2] and float(row[2]) > 0 else close_v
+            low_v = round(float(row[3]), 2) if row[3] and float(row[3]) > 0 else close_v
+            hist_map[d_fmt] = close_v
+            ohlc_map[d_fmt] = (open_v, high_v, low_v, close_v)
+        else:
+            hist_map[d_fmt] = round(float(row[1]), 2)
 
     if hist_map:
         sorted_dates = sorted(hist_map.keys())
         final_hist = [{"date": d, "value": hist_map[d]} for d in sorted_dates][-200:]
+        latest_date = final_hist[-1]["date"]
         price = final_hist[-1]["value"]
         prev_price = final_hist[-2]["value"] if len(final_hist) >= 2 else price
         change = round(price - prev_price, 2)
         pct = round((change / prev_price) * 100, 2) if prev_price != 0 else 0.0
+
+        if latest_date in ohlc_map:
+            open_p, high_p, low_p, close_p = ohlc_map[latest_date]
+        else:
+            cached_vk_meta = old_cache.get("vkospi", {})
+            cached_last_d = str(cache_hist[-1]["date"]).split("T")[0] if cache_hist else ""
+            if cached_last_d == latest_date and cached_vk_meta.get("open"):
+                open_p = round(float(cached_vk_meta.get("open", price)), 2)
+                high_p = round(float(cached_vk_meta.get("high", price)), 2)
+                low_p = round(float(cached_vk_meta.get("low", price)), 2)
+                close_p = price
+            else:
+                open_p = high_p = low_p = close_p = price
 
         meta = INDICATORS_META.get("VKOSPI", {})
         result_item = {
@@ -1078,15 +1112,15 @@ def fetch_vkospi_direct(existing_item=None, force=False):
             "price": price,
             "change_amt": change,
             "change_percent": pct,
-            "open": price,
-            "high": price,
-            "low": price,
-            "close": price,
+            "open": open_p,
+            "high": high_p,
+            "low": low_p,
+            "close": close_p,
             "history": final_hist,
             "negative_favorable": meta.get("negative_favorable", True),
             "is_integer_only": False,
             "is_percent": False,
-            "trade_date": final_hist[-1]["date"]
+            "trade_date": latest_date
         }
 
         update_krx_cache_json({
@@ -1094,10 +1128,10 @@ def fetch_vkospi_direct(existing_item=None, force=False):
                 "price": price,
                 "changeAmt": change,
                 "changePercent": pct,
-                "open": price,
-                "high": price,
-                "low": price,
-                "close": price,
+                "open": open_p,
+                "high": high_p,
+                "low": low_p,
+                "close": close_p,
                 "history": [{"date": f"{h['date']}T00:00:00.000Z", "value": h["value"]} for h in final_hist]
             }
         })
